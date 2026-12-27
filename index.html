@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
   <title>9upper · 極簡連線吹水遊戲</title>
   <script src="https://cdn.tailwindcss.com/3.4.17"></script>
-  <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/mqtt@5.10.1/dist/mqtt.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.min.js"></script>
   <style>
     @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap');
@@ -63,7 +63,7 @@
   <!-- Top Bar -->
   <header class="w-full max-w-lg px-4 pt-4 pb-2 flex items-center justify-between">
     <div class="flex items-center gap-2">
-      <span class="font-bold tracking-tight text-lg">9upper</span><span class="text-[10px] font-mono text-neutral-400">v3.2</span>
+      <span class="font-bold tracking-tight text-lg">9upper</span><span class="text-[10px] font-mono text-neutral-400">v4.0</span>
       <span id="connBadge" class="hidden text-[11px] font-medium px-2 py-0.5 rounded-full border border-neutral-200 text-neutral-500 flex items-center gap-1.5">
         <span id="connDot" class="w-1.5 h-1.5 rounded-full bg-neutral-400"></span>
         <span id="connText">離線</span>
@@ -248,22 +248,16 @@
       // ============================================================
       // 3. Persistent Session & Networking (Crash Recovery + Anti-Flicker)
       // ============================================================
-      const PEER_PREFIX = 'hk9upper-v2-';
-      const SESSION_KEY = '9upper_session_v3';
-      const PID_KEY = '9upper_pid_v3';
-      const SESSION_TTL_MS = 3 * 60 * 60 * 1000; // 3 hours
-
-      const PEER_CONFIG = {
-        debug: 0,
-        config: {
-          iceServers: [
-            { urls: 'stun:stun.l.google.com:19302' },
-            { urls: 'stun:stun1.l.google.com:19302' },
-            { urls: 'stun:stun2.l.google.com:19302' },
-            { urls: 'stun:stun.cloudflare.com:3478' }
-          ]
-        }
-      };
+      const ROOM_PREFIX = 'hk9upper/v4/';
+      const BC_PREFIX = 'hk9upper-bc-v4-';
+      const MQTT_BROKERS = [
+        'wss://broker.hivemq.com:8884/mqtt',
+        'wss://test.mosquitto.org:8081/'
+      ];
+      const STORAGE_PLAYER_ID = 'hk9upper_player_id_v3';
+      const STORAGE_NAME = 'hk9upper_player_name_v3';
+      const STORAGE_SESSION = 'hk9upper_session_v3';
+      const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
 
       function uid() { return Math.random().toString(36).slice(2, 10); }
       function genCode() {
@@ -345,10 +339,20 @@
           return false;
         }
       }
+      function getUrlBrokerIdx() {
+        try {
+          const params = new URLSearchParams(window.location.search);
+          const b = parseInt(params.get('b') || '0', 10);
+          return (b >= 0 && b < MQTT_BROKERS.length) ? b : 0;
+        } catch (_) {
+          return 0;
+        }
+      }
       function buildShareUrl(code) {
         if (!isPublicHosted()) return '';
         const base = window.location.origin + window.location.pathname;
-        return `${base}?room=${encodeURIComponent(code)}`;
+        const bParam = local.brokerIdx > 0 ? `&b=${local.brokerIdx}` : '';
+        return `${base}?room=${encodeURIComponent(code)}${bParam}`;
       }
       function downloadHtmlFile() {
         try {
@@ -399,12 +403,16 @@
         roleHidden: false,
         customStar: 2,
         lastRenderKey: '',
-        peer: null,
-        hostConn: null,
-        clientConns: new Map(),
-        playerPeerMap: new Map(),
+        mqttClient: null,
+        brokerIdx: getUrlBrokerIdx(),
+        connectStepText: '正在連接雲端伺服器...',
+        lastSeenMap: new Map(),
         bc: null,
         timerInterval: null,
+        heartbeatInterval: null,
+        presenceInterval: null,
+        failoverTimer: null,
+        joinTimeoutTimer: null,
         reconnectTimer: null,
         reconnectAttempts: 0,
         botTimers: []
@@ -481,7 +489,7 @@
         btnRec.classList.toggle('hidden', status !== 'offline');
         if (status === 'online') {
           dot.className = 'w-1.5 h-1.5 rounded-full bg-emerald-500';
-          txt.textContent = 'P2P 已連線';
+          txt.textContent = '雲端已連線';
         } else if (status === 'connecting') {
           dot.className = 'w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse';
           txt.textContent = '連線中';
@@ -525,29 +533,49 @@
 
       function cleanupNetwork() {
         clearInterval(local.timerInterval);
+        clearInterval(local.heartbeatInterval);
+        clearInterval(local.presenceInterval);
+        clearTimeout(local.failoverTimer);
+        clearTimeout(local.joinTimeoutTimer);
         clearTimeout(local.reconnectTimer);
         local.botTimers.forEach(t => clearTimeout(t));
         local.botTimers = [];
+        local.lastSeenMap.clear();
         if (local.bc) { try { local.bc.close(); } catch (_) {} local.bc = null; }
-        if (local.hostConn) { try { local.hostConn.close(); } catch (_) {} local.hostConn = null; }
-        local.clientConns.forEach(c => { try { c.close(); } catch (_) {} });
-        local.clientConns.clear();
-        local.playerPeerMap.clear();
-        if (local.peer) { try { local.peer.destroy(); } catch (_) {} local.peer = null; }
+        if (local.mqttClient) {
+          try { local.mqttClient.end(true); } catch (_) {}
+          local.mqttClient = null;
+        }
       }
 
       // ============================================================
-      // 5. Host & Client Messaging + Auto-Reconnect Layer
+      // 5. Host & Client Messaging (MQTT over WSS Cloud Relay + BroadcastChannel)
       // ============================================================
+      function topicBcast(code) { return ROOM_PREFIX + code + '/bcast'; }
+      function topicToHost(code) { return ROOM_PREFIX + code + '/tohost'; }
+      function topicDirect(code, pid) { return ROOM_PREFIX + code + '/to/' + pid; }
+
+      function mqttPublish(topic, obj) {
+        if (!local.mqttClient || !local.mqttClient.connected) return false;
+        try {
+          local.mqttClient.publish(topic, JSON.stringify({ ...obj, from: local.myId }), { qos: 0, retain: false });
+          return true;
+        } catch (_) {
+          return false;
+        }
+      }
+
+      function setConnectStep(msg) {
+        local.connectStepText = msg;
+        const el = document.getElementById('connectStepText');
+        if (el) el.textContent = msg;
+      }
+
       function broadcastState() {
         if (!local.isHost) return;
         saveSession();
         const payload = { type: 'STATE', state };
-        local.clientConns.forEach(conn => {
-          if (conn && conn.open) {
-            try { conn.send(payload); } catch (_) {}
-          }
-        });
+        mqttPublish(topicBcast(local.roomCode), payload);
         if (local.bc) {
           try { local.bc.postMessage({ ...payload, from: local.myId }); } catch (_) {}
         }
@@ -563,101 +591,111 @@
           timerSec: state.timerSec,
           timerRunning: state.timerRunning
         };
-        local.clientConns.forEach(conn => {
-          if (conn && conn.open) {
-            try { conn.send(payload); } catch (_) {}
-          }
-        });
+        mqttPublish(topicBcast(local.roomCode), payload);
         if (local.bc) {
           try { local.bc.postMessage({ ...payload, from: local.myId }); } catch (_) {}
         }
         updateTimersInPlace();
       }
 
-      function sendToHost(msg) {
-        if (local.isHost) {
-          handleHostMessage(msg, null);
-          return;
-        }
-        if (local.hostConn && local.hostConn.open) {
-          try { local.hostConn.send(msg); return; } catch (_) {}
-        }
+      function sendDirectToClient(playerId, payload) {
+        if (!local.isHost || !playerId) return;
+        mqttPublish(topicDirect(local.roomCode, playerId), payload);
         if (local.bc) {
-          try { local.bc.postMessage({ ...msg, from: local.myId }); return; } catch (_) {}
+          try { local.bc.postMessage({ ...payload, targetId: playerId, from: local.myId }); } catch (_) {}
         }
-        showToast('暫時斷線，正在嘗試重連...');
-        scheduleClientReconnect(true);
       }
 
-      function startHostNetwork(code, retryCount = 0) {
-        if (local.peer) { try { local.peer.destroy(); } catch (_) {} local.peer = null; }
+      function sendToHost(msg) {
+        if (local.isHost) {
+          handleHostMessage(msg);
+          return;
+        }
+        let sent = false;
+        if (mqttPublish(topicToHost(local.roomCode), msg)) sent = true;
+        if (local.bc) {
+          try { local.bc.postMessage({ ...msg, from: local.myId }); sent = true; } catch (_) {}
+        }
+        if (!sent) {
+          showToast('暫時斷線，正在嘗試重連...');
+          scheduleClientReconnect(true);
+        }
+      }
+
+      function startHostNetwork(code, brokerIdx = 0) {
+        clearInterval(local.presenceInterval);
+        clearTimeout(local.failoverTimer);
+        if (local.mqttClient) { try { local.mqttClient.end(true); } catch (_) {} local.mqttClient = null; }
         if (local.bc) { try { local.bc.close(); } catch (_) {} local.bc = null; }
 
-        // 1) BroadcastChannel
+        local.brokerIdx = brokerIdx;
+
+        // 1) BroadcastChannel (instant same-browser testing)
         try {
-          local.bc = new BroadcastChannel(PEER_PREFIX + code);
+          local.bc = new BroadcastChannel(BC_PREFIX + code);
           local.bc.onmessage = (ev) => {
             if (!ev.data || ev.data.from === local.myId) return;
-            handleHostMessage(ev.data, null);
+            handleHostMessage(ev.data);
           };
         } catch (_) {}
 
-        // 2) PeerJS
+        // 2) MQTT over WSS Cloud Relay (works across all 4G/5G/Wi-Fi NATs)
         setConnStatus('connecting');
-        if (typeof Peer !== 'undefined') {
+        if (typeof mqtt !== 'undefined') {
           try {
-            const peer = new Peer(PEER_PREFIX + code, PEER_CONFIG);
-            local.peer = peer;
-            peer.on('open', () => {
+            let connectedOnce = false;
+            const brokerUrl = MQTT_BROKERS[brokerIdx] || MQTT_BROKERS[0];
+            const client = mqtt.connect(brokerUrl, {
+              clientId: 'h9u_' + local.myId + '_' + Math.random().toString(36).slice(2, 6),
+              clean: true,
+              keepalive: 25,
+              reconnectPeriod: 2000,
+              connectTimeout: 6000
+            });
+            local.mqttClient = client;
+
+            // Auto-failover to backup WSS broker if primary is blocked/slow
+            local.failoverTimer = setTimeout(() => {
+              if (!connectedOnce && local.isHost && local.roomCode === code) {
+                if (brokerIdx + 1 < MQTT_BROKERS.length) {
+                  startHostNetwork(code, brokerIdx + 1);
+                } else {
+                  setConnStatus('local');
+                  render();
+                }
+              }
+            }, 6500);
+
+            client.on('connect', () => {
+              connectedOnce = true;
+              clearTimeout(local.failoverTimer);
               setConnStatus('online');
+              client.subscribe(topicToHost(code), { qos: 0 }, () => {
+                // Immediately publish room state so any waiting client syncs at once
+                mqttPublish(topicBcast(code), { type: 'STATE', state });
+              });
               render();
             });
-            peer.on('disconnected', () => {
-              if (local.isHost && local.peer && !local.peer.destroyed) {
-                setConnStatus('connecting');
-                try { local.peer.reconnect(); } catch (_) {}
-              }
+
+            client.on('reconnect', () => {
+              if (local.isHost && local.roomCode === code) setConnStatus('connecting');
             });
-            peer.on('connection', (conn) => {
-              local.clientConns.set(conn.peer, conn);
-              conn.on('open', () => {
-                local.clientConns.set(conn.peer, conn);
-                try { conn.send({ type: 'HELLO', roomCode: code }); } catch (_) {}
-              });
-              conn.on('data', (data) => {
-                local.clientConns.set(conn.peer, conn);
-                handleHostMessage(data, conn);
-              });
-              conn.on('close', () => {
-                local.clientConns.delete(conn.peer);
-                for (const [pid, peerId] of local.playerPeerMap.entries()) {
-                  if (peerId === conn.peer) {
-                    local.playerPeerMap.delete(pid);
-                    const p = state.players.find(pl => pl.id === pid);
-                    if (p) {
-                      p.online = false;
-                      broadcastState();
-                    }
-                  }
-                }
-              });
+
+            client.on('offline', () => {
+              if (local.isHost && local.roomCode === code) setConnStatus('offline');
             });
-            peer.on('error', (err) => {
-              if (err && err.type === 'unavailable-id' && local.isHost && local.roomCode === code) {
-                if (retryCount < 6) {
-                  setConnStatus('connecting');
-                  showToast('正在重新接管房間連線...');
-                  clearTimeout(local.reconnectTimer);
-                  local.reconnectTimer = setTimeout(() => {
-                    if (local.isHost && local.roomCode === code) startHostNetwork(code, retryCount + 1);
-                  }, 2000);
-                  return;
-                }
-              }
-              if (local.connStatus !== 'online') {
-                setConnStatus('local');
-                render();
-              }
+
+            client.on('message', (_topic, payload) => {
+              try {
+                const msg = JSON.parse(payload.toString());
+                if (!msg || msg.from === local.myId) return;
+                if (msg.playerId) local.lastSeenMap.set(msg.playerId, Date.now());
+                handleHostMessage(msg);
+              } catch (_) {}
+            });
+
+            client.on('error', () => {
+              // Handled by failoverTimer / reconnect
             });
           } catch (_) {
             setConnStatus('local');
@@ -665,6 +703,22 @@
         } else {
           setConnStatus('local');
         }
+
+        // Presence check: mark idle disconnected players offline after 32s without heartbeat
+        local.presenceInterval = setInterval(() => {
+          if (!local.isHost || local.view === 'home') return;
+          const now = Date.now();
+          let changed = false;
+          state.players.forEach(p => {
+            if (p.isHost || p.isBot) return;
+            const last = local.lastSeenMap.get(p.id);
+            if (p.online && last && (now - last > 32000)) {
+              p.online = false;
+              changed = true;
+            }
+          });
+          if (changed) broadcastState();
+        }, 10000);
       }
 
       function createRoom(name) {
@@ -697,7 +751,7 @@
           timerRunning: false
         };
 
-        startHostNetwork(local.roomCode);
+        startHostNetwork(local.roomCode, 0);
         saveSession();
         AudioFX.join();
         render();
@@ -710,15 +764,18 @@
         local.isHost = true;
         local.roomCode = saved.roomCode;
         state = saved.state;
+        const now = Date.now();
         state.players.forEach(p => {
           if (p.id === local.myId || p.isBot) p.online = true;
-          else p.online = false;
+          else {
+            p.online = false;
+            local.lastSeenMap.set(p.id, now);
+          }
         });
         local.view = state.phase === 'lobby' ? 'lobby' : 'game';
         local.roleHidden = false;
 
-        startHostNetwork(local.roomCode);
-        // Resume prep timer cleanly if restored mid-prep
+        startHostNetwork(local.roomCode, 0);
         if (state.phase === 'prep' && state.prepSec > 0) {
           startPrepInterval();
         } else if (state.phase === 'playing' && state.timerRunning && state.timerSec > 0) {
@@ -729,16 +786,21 @@
         render();
       }
 
-      function connectClientToRoom(code, isRetry) {
+      function connectClientToRoom(code, isRetry, brokerIdx) {
         if (local.isHost || local.view === 'home') return;
-        if (local.hostConn) { try { local.hostConn.close(); } catch (_) {} local.hostConn = null; }
-        if (local.peer) { try { local.peer.destroy(); } catch (_) {} local.peer = null; }
+        clearInterval(local.heartbeatInterval);
+        clearTimeout(local.failoverTimer);
+        clearTimeout(local.joinTimeoutTimer);
+        if (local.mqttClient) { try { local.mqttClient.end(true); } catch (_) {} local.mqttClient = null; }
         if (local.bc) { try { local.bc.close(); } catch (_) {} local.bc = null; }
 
+        const activeBrokerIdx = (typeof brokerIdx === 'number') ? brokerIdx : local.brokerIdx;
+        local.brokerIdx = activeBrokerIdx;
+
         setConnStatus('connecting');
+        setConnectStep(activeBrokerIdx === 0 ? '正在連接雲端伺服器...' : '正在切換備用伺服器...');
         let joined = false;
         let joinRetryTimer = null;
-        let lastErrType = '';
 
         const stopJoinRetry = () => {
           if (joinRetryTimer) { clearInterval(joinRetryTimer); joinRetryTimer = null; }
@@ -746,6 +808,8 @@
 
         const onStateReceived = (newState) => {
           stopJoinRetry();
+          clearTimeout(local.failoverTimer);
+          clearTimeout(local.joinTimeoutTimer);
           const wasOffline = !joined;
           if (!joined) {
             joined = true;
@@ -780,102 +844,114 @@
           }
         };
 
-        // 1) BroadcastChannel
+        const handleIncoming = (data, isLocalBc) => {
+          if (!data || data.from === local.myId) return;
+          if (data.type === 'STATE') {
+            if (isLocalBc && local.connStatus === 'connecting') setConnStatus('local');
+            else if (!isLocalBc) setConnStatus('online');
+            onStateReceived(data.state);
+          } else if (data.type === 'TICK') {
+            onTickReceived(data);
+          } else if (data.type === 'REJECT') {
+            if (data.targetId && data.targetId !== local.myId) return;
+            stopJoinRetry();
+            clearTimeout(local.failoverTimer);
+            clearTimeout(local.joinTimeoutTimer);
+            showToast(data.reason || '無法加入房間');
+            leaveRoom(true);
+          }
+        };
+
+        // 1) BroadcastChannel (same-device local testing)
         try {
-          local.bc = new BroadcastChannel(PEER_PREFIX + code);
-          local.bc.onmessage = (ev) => {
-            if (!ev.data || ev.data.from === local.myId) return;
-            if (ev.data.type === 'STATE') {
-              if (local.connStatus === 'connecting') setConnStatus('local');
-              onStateReceived(ev.data.state);
-            } else if (ev.data.type === 'TICK') {
-              onTickReceived(ev.data);
-            } else if (ev.data.type === 'REJECT') {
-              stopJoinRetry();
-              showToast(ev.data.reason || '無法加入房間');
-              leaveRoom(true);
-            }
-          };
+          local.bc = new BroadcastChannel(BC_PREFIX + code);
+          local.bc.onmessage = (ev) => handleIncoming(ev.data, true);
           local.bc.postMessage({ type: 'JOIN', playerId: local.myId, name: local.myName, from: local.myId });
         } catch (_) {}
 
-        // 2) PeerJS with handshake retry
-        if (typeof Peer !== 'undefined') {
+        // 2) MQTT over WSS Cloud Relay
+        if (typeof mqtt !== 'undefined') {
           try {
-            const peer = new Peer(undefined, PEER_CONFIG);
-            local.peer = peer;
-            peer.on('open', () => {
-              const conn = peer.connect(PEER_PREFIX + code, { reliable: true });
-              local.hostConn = conn;
-              const sendJoin = () => {
-                if (joined || !conn) return;
-                try { conn.send({ type: 'JOIN', playerId: local.myId, name: local.myName }); } catch (_) {}
-              };
-              conn.on('open', () => {
-                setConnStatus('online');
+            const brokerUrl = MQTT_BROKERS[activeBrokerIdx] || MQTT_BROKERS[0];
+            const client = mqtt.connect(brokerUrl, {
+              clientId: 'c9u_' + local.myId + '_' + Math.random().toString(36).slice(2, 6),
+              clean: true,
+              keepalive: 25,
+              reconnectPeriod: 2000,
+              connectTimeout: 6000
+            });
+            local.mqttClient = client;
+
+            const sendJoin = () => {
+              if (joined || local.view === 'home') return;
+              mqttPublish(topicToHost(code), { type: 'JOIN', playerId: local.myId, name: local.myName });
+            };
+
+            client.on('connect', () => {
+              setConnStatus('online');
+              setConnectStep('已連上雲端，正在等候房主同步...');
+              client.subscribe([topicBcast(code), topicDirect(code, local.myId)], { qos: 0 }, () => {
                 sendJoin();
-                let tries = 0;
                 stopJoinRetry();
+                let tries = 0;
                 joinRetryTimer = setInterval(() => {
                   tries += 1;
-                  if (joined || tries >= 6 || local.view === 'home') {
+                  if (joined || tries >= 8 || local.view === 'home') {
                     stopJoinRetry();
                     return;
                   }
                   sendJoin();
                 }, 1200);
               });
-              conn.on('data', (data) => {
-                if (!data) return;
-                if (data.type === 'HELLO' && !joined) {
-                  setConnStatus('online');
-                  sendJoin();
-                } else if (data.type === 'STATE') {
-                  setConnStatus('online');
-                  onStateReceived(data.state);
-                } else if (data.type === 'TICK') {
-                  onTickReceived(data);
-                } else if (data.type === 'REJECT') {
-                  stopJoinRetry();
-                  showToast(data.reason || '無法加入房間');
-                  leaveRoom(true);
-                }
-              });
-              conn.on('close', () => {
-                stopJoinRetry();
-                if (local.view !== 'home' && !local.isHost) {
-                  setConnStatus('offline');
-                  scheduleClientReconnect(false);
-                }
-              });
-              conn.on('error', (err) => {
-                if (err && err.type) lastErrType = err.type;
-                if (!joined && !isRetry) setConnStatus('offline');
-              });
             });
-            peer.on('error', (err) => {
-              if (err && err.type) lastErrType = err.type;
-              if (!joined && local.view !== 'home') {
-                setConnStatus('offline');
-                if (isRetry) scheduleClientReconnect(false);
+
+            client.on('reconnect', () => {
+              if (!local.isHost && local.view !== 'home') setConnStatus('connecting');
+            });
+
+            client.on('offline', () => {
+              if (!local.isHost && local.view !== 'home') setConnStatus('offline');
+            });
+
+            client.on('message', (_topic, payload) => {
+              try {
+                const data = JSON.parse(payload.toString());
+                handleIncoming(data, false);
+              } catch (_) {}
+            });
+
+            client.on('error', () => {
+              // Handled by failover / timeout
+            });
+
+            // Heartbeat every 10s so Host knows player is still online
+            local.heartbeatInterval = setInterval(() => {
+              if (!local.isHost && local.view !== 'home' && local.mqttClient && local.mqttClient.connected) {
+                mqttPublish(topicToHost(code), { type: 'PING', playerId: local.myId });
               }
-            });
+            }, 10000);
           } catch (_) {}
         }
 
-        // Initial join timeout (15s for mobile 4G/5G ICE negotiation)
-        if (!isRetry) {
-          setTimeout(() => {
+        // If no response on broker 0 after 6s, automatically try backup broker 1
+        if (!isRetry && activeBrokerIdx === 0 && MQTT_BROKERS.length > 1) {
+          local.failoverTimer = setTimeout(() => {
+            if (!joined && local.view !== 'home' && !local.isHost && state.players.length === 0) {
+              stopJoinRetry();
+              connectClientToRoom(code, false, 1);
+            }
+          }, 6000);
+        }
+
+        // Final join timeout (12s on last broker)
+        if (!isRetry && (activeBrokerIdx >= MQTT_BROKERS.length - 1 || MQTT_BROKERS.length === 1)) {
+          local.joinTimeoutTimer = setTimeout(() => {
             stopJoinRetry();
             if (!joined && local.view !== 'home' && !local.isHost && state.players.length === 0) {
-              if (lastErrType === 'peer-unavailable') {
-                showToast('搵唔到房間 ' + code + '（請確認房主開緊房同大家已刷新至 v3.2）');
-              } else {
-                showToast('連線逾時，請雙方重新整理網頁後再試');
-              }
+              showToast('搵唔到房間 ' + code + '（請確認房主開緊房，同埋雙方都係 v4.0）');
               leaveRoom(false);
             }
-          }, 15000);
+          }, 12000);
         }
       }
 
@@ -883,12 +959,12 @@
         if (local.isHost || local.view === 'home' || !local.roomCode) return;
         clearTimeout(local.reconnectTimer);
         if (immediate) local.reconnectAttempts = 0;
-        if (local.reconnectAttempts >= 10) return;
+        if (local.reconnectAttempts >= 8) return;
         local.reconnectAttempts += 1;
-        const delay = immediate ? 200 : Math.min(2500 * local.reconnectAttempts, 6000);
+        const delay = immediate ? 200 : Math.min(2000 * local.reconnectAttempts, 6000);
         local.reconnectTimer = setTimeout(() => {
-          if (local.view !== 'home' && !local.isHost && local.connStatus !== 'online') {
-            connectClientToRoom(local.roomCode, true);
+          if (local.view !== 'home' && !local.isHost && (!local.mqttClient || !local.mqttClient.connected)) {
+            connectClientToRoom(local.roomCode, true, local.brokerIdx);
           }
         }, delay);
       }
@@ -909,11 +985,14 @@
         local.reconnectAttempts = 0;
         state.players = [];
         saveSession();
-        connectClientToRoom(code, false);
+        connectClientToRoom(code, false, local.brokerIdx);
         render();
       }
 
       function leaveRoom(clearSessionFlag) {
+        if (!local.isHost && local.roomCode) {
+          mqttPublish(topicToHost(local.roomCode), { type: 'LEAVE', playerId: local.myId });
+        }
         cleanupNetwork();
         if (clearSessionFlag !== false) clearSavedSession();
         local.isHost = false;
@@ -927,39 +1006,69 @@
       document.addEventListener('visibilitychange', () => {
         if (document.visibilityState !== 'visible' || local.view === 'home') return;
         if (local.isHost) {
-          if (local.peer && local.peer.disconnected && !local.peer.destroyed) {
-            try { local.peer.reconnect(); } catch (_) {}
+          if (!local.mqttClient || !local.mqttClient.connected) {
+            startHostNetwork(local.roomCode, local.brokerIdx);
+          } else {
+            mqttPublish(topicBcast(local.roomCode), { type: 'STATE', state });
           }
         } else {
-          if (!local.hostConn || !local.hostConn.open) {
+          if (!local.mqttClient || !local.mqttClient.connected) {
             scheduleClientReconnect(true);
+          } else {
+            mqttPublish(topicToHost(local.roomCode), { type: 'JOIN', playerId: local.myId, name: local.myName });
           }
         }
       });
       window.addEventListener('online', () => {
         if (local.view === 'home') return;
-        if (local.isHost && local.peer && local.peer.disconnected && !local.peer.destroyed) {
-          try { local.peer.reconnect(); } catch (_) {}
-        } else if (!local.isHost && (!local.hostConn || !local.hostConn.open)) {
-          scheduleClientReconnect(true);
+        if (local.isHost) {
+          if (!local.mqttClient || !local.mqttClient.connected) startHostNetwork(local.roomCode, local.brokerIdx);
+        } else {
+          if (!local.mqttClient || !local.mqttClient.connected) scheduleClientReconnect(true);
+        }
+      });
+      window.addEventListener('pagehide', () => {
+        if (!local.isHost && local.roomCode && local.view !== 'home') {
+          mqttPublish(topicToHost(local.roomCode), { type: 'LEAVE', playerId: local.myId });
         }
       });
 
       // ============================================================
       // 6. Host Game Logic
       // ============================================================
-      function handleHostMessage(msg, conn) {
+      function handleHostMessage(msg) {
         if (!local.isHost || !msg || !msg.type) return;
+
+        if (msg.type === 'PING') {
+          const p = state.players.find(pl => pl.id === msg.playerId);
+          if (p) {
+            local.lastSeenMap.set(p.id, Date.now());
+            if (!p.online) {
+              p.online = true;
+              broadcastState();
+            }
+          }
+          return;
+        }
+
+        if (msg.type === 'LEAVE') {
+          const p = state.players.find(pl => pl.id === msg.playerId);
+          if (p && !p.isHost && !p.isBot && p.online) {
+            p.online = false;
+            broadcastState();
+          }
+          return;
+        }
 
         if (msg.type === 'JOIN') {
           const cleanName = (msg.name || '玩家').slice(0, 12);
+          local.lastSeenMap.set(msg.playerId, Date.now());
           // 1) Exact playerId match (seamless rejoin even mid-game!)
           let existing = state.players.find(p => p.id === msg.playerId);
           // 2) Fallback: match offline player with same nickname mid-game (e.g., reopened in different browser)
           if (!existing && state.phase !== 'lobby') {
             existing = state.players.find(p => !p.isBot && !p.online && p.name === cleanName);
             if (existing) {
-              // Remap their playerId cleanly in roles & deltas
               const oldId = existing.id;
               existing.id = msg.playerId;
               if (state.roles[oldId]) { state.roles[msg.playerId] = state.roles[oldId]; delete state.roles[oldId]; }
@@ -968,22 +1077,18 @@
             }
           }
           if (existing) {
+            const wasOffline = !existing.online;
             existing.online = true;
-            if (conn) {
-              local.clientConns.set(conn.peer, conn);
-              local.playerPeerMap.set(existing.id, conn.peer);
-              try { conn.send({ type: 'STATE', state }); } catch (_) {}
-            }
-            AudioFX.join();
+            if (wasOffline) AudioFX.join();
             broadcastState();
             return;
           }
           if (state.phase !== 'lobby') {
-            if (conn && conn.open) conn.send({ type: 'REJECT', reason: '遊戲進行中（如係閃退，請用原本相同暱稱重入）' });
+            sendDirectToClient(msg.playerId, { type: 'REJECT', reason: '遊戲進行中（如係閃退，請用原本相同暱稱重入）' });
             return;
           }
           if (state.players.length >= 9) {
-            if (conn && conn.open) conn.send({ type: 'REJECT', reason: '房間已滿（最多 9 人）' });
+            sendDirectToClient(msg.playerId, { type: 'REJECT', reason: '房間已滿（最多 9 人）' });
             return;
           }
           state.players.push({
@@ -994,11 +1099,6 @@
             isBot: false,
             online: true
           });
-          if (conn) {
-            local.clientConns.set(conn.peer, conn);
-            local.playerPeerMap.set(msg.playerId, conn.peer);
-            try { conn.send({ type: 'STATE', state }); } catch (_) {}
-          }
           AudioFX.join();
           broadcastState();
         }
@@ -1349,7 +1449,8 @@
 
       function renderHome(anim) {
         const hasPrefill = Boolean(local.prefillCode);
-        const saved = loadSavedSession();
+        const rawSaved = loadSavedSession();
+        const saved = (rawSaved && (!hasPrefill || rawSaved.roomCode === local.prefillCode)) ? rawSaved : null;
         return `
           <div class="flex-1 flex flex-col justify-center py-6 space-y-5 ${anim}">
             <div class="space-y-1.5">
@@ -1462,7 +1563,9 @@
           return `
             <div class="flex-1 flex flex-col items-center justify-center py-16 space-y-3 ${anim}">
               <div class="w-6 h-6 border-2 border-neutral-300 border-t-neutral-900 rounded-full animate-spin"></div>
-              <p class="text-sm text-neutral-500">正在連接房間 <span class="mono font-semibold text-neutral-900">${esc(local.roomCode)}</span>...</p>
+              <p class="text-sm text-neutral-500">正在連接房間 <span class="mono font-semibold text-neutral-900">${esc(local.roomCode)}</span></p>
+              <p id="connectStepText" class="text-xs text-neutral-400">${esc(local.connectStepText)}</p>
+              <button id="btnCancelJoin" type="button" class="btn-ghost mt-2 px-4 py-1.5 rounded-lg text-xs text-neutral-500">返回首頁</button>
             </div>
           `;
         }
@@ -1499,7 +1602,7 @@
               </div>
               ${hosted ? `
                 <p class="text-[11px] text-neutral-400 leading-relaxed">
-                  ${local.connStatus === 'online' ? '點對點連線就緒：朋友掃碼或開連結即自動填入邀請碼入房' : '連線初始化中或網絡受限，請稍候或切換至 4G/5G'}
+                  ${local.connStatus === 'online' ? '雲端連線就緒：朋友掃碼或開連結即可入房（支援 4G/5G/Wi-Fi）' : '正在連接雲端伺服器，請稍候...'}
                 </p>
               ` : `
                 <div class="text-[11px] text-neutral-500 bg-neutral-50 border border-neutral-200/80 rounded-xl px-3 py-2 text-left leading-relaxed">
@@ -1545,6 +1648,8 @@
       }
 
       function bindLobbyEvents() {
+        const btnCancel = document.getElementById('btnCancelJoin');
+        if (btnCancel) btnCancel.addEventListener('click', () => leaveRoom(false));
         const code = state.roomCode || local.roomCode;
         const btnCopy = document.getElementById('btnCopyCode');
         if (btnCopy) btnCopy.addEventListener('click', () => copyText(code, '邀請碼：' + code));
