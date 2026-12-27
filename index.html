@@ -63,7 +63,7 @@
   <!-- Top Bar -->
   <header class="w-full max-w-lg px-4 pt-4 pb-2 flex items-center justify-between">
     <div class="flex items-center gap-2">
-      <span class="font-bold tracking-tight text-lg">9upper</span>
+      <span class="font-bold tracking-tight text-lg">9upper</span><span class="text-[10px] font-mono text-neutral-400">v3.2</span>
       <span id="connBadge" class="hidden text-[11px] font-medium px-2 py-0.5 rounded-full border border-neutral-200 text-neutral-500 flex items-center gap-1.5">
         <span id="connDot" class="w-1.5 h-1.5 rounded-full bg-neutral-400"></span>
         <span id="connText">離線</span>
@@ -248,7 +248,7 @@
       // ============================================================
       // 3. Persistent Session & Networking (Crash Recovery + Anti-Flicker)
       // ============================================================
-      const PEER_PREFIX = 'hk9upper-v3-';
+      const PEER_PREFIX = 'hk9upper-v2-';
       const SESSION_KEY = '9upper_session_v3';
       const PID_KEY = '9upper_pid_v3';
       const SESSION_TTL_MS = 3 * 60 * 60 * 1000; // 3 hours
@@ -501,11 +501,13 @@
         const prepBar = document.getElementById('prepBar');
         if (prepTop) {
           prepTop.textContent = `作故仔 ${state.prepSec}s`;
-          prepTop.className = `mono font-bold ${state.prepSec <= 5 ? 'text-red-600' : 'text-neutral-900'}`;
+          prepTop.classList.toggle('text-red-600', state.prepSec <= 5);
+          prepTop.classList.toggle('text-neutral-900', state.prepSec > 5);
         }
         if (prepSecEl) {
           prepSecEl.textContent = `${state.prepSec}s`;
-          prepSecEl.className = `mono text-lg font-bold ${state.prepSec <= 5 ? 'text-red-600' : 'text-neutral-900'}`;
+          prepSecEl.classList.toggle('text-red-600', state.prepSec <= 5);
+          prepSecEl.classList.toggle('text-neutral-900', state.prepSec > 5);
         }
         if (prepBar) {
           const pct = Math.max(0, Math.min(100, (state.prepSec / 30) * 100));
@@ -516,7 +518,8 @@
           const mins = Math.floor(state.timerSec / 60);
           const secs = String(state.timerSec % 60).padStart(2, '0');
           discEl.textContent = `${mins}:${secs}`;
-          discEl.className = `mono font-semibold ${state.timerSec <= 15 ? 'text-red-600' : 'text-neutral-800'}`;
+          discEl.classList.toggle('text-red-600', state.timerSec <= 15);
+          discEl.classList.toggle('text-neutral-800', state.timerSec > 15);
         }
       }
 
@@ -553,7 +556,6 @@
 
       function broadcastTick() {
         if (!local.isHost) return;
-        saveSession();
         const payload = {
           type: 'TICK',
           phase: state.phase,
@@ -587,7 +589,10 @@
         scheduleClientReconnect(true);
       }
 
-      function startHostNetwork(code) {
+      function startHostNetwork(code, retryCount = 0) {
+        if (local.peer) { try { local.peer.destroy(); } catch (_) {} local.peer = null; }
+        if (local.bc) { try { local.bc.close(); } catch (_) {} local.bc = null; }
+
         // 1) BroadcastChannel
         try {
           local.bc = new BroadcastChannel(PEER_PREFIX + code);
@@ -603,7 +608,10 @@
           try {
             const peer = new Peer(PEER_PREFIX + code, PEER_CONFIG);
             local.peer = peer;
-            peer.on('open', () => { setConnStatus('online'); });
+            peer.on('open', () => {
+              setConnStatus('online');
+              render();
+            });
             peer.on('disconnected', () => {
               if (local.isHost && local.peer && !local.peer.destroyed) {
                 setConnStatus('connecting');
@@ -611,8 +619,15 @@
               }
             });
             peer.on('connection', (conn) => {
-              conn.on('open', () => { local.clientConns.set(conn.peer, conn); });
-              conn.on('data', (data) => { handleHostMessage(data, conn); });
+              local.clientConns.set(conn.peer, conn);
+              conn.on('open', () => {
+                local.clientConns.set(conn.peer, conn);
+                try { conn.send({ type: 'HELLO', roomCode: code }); } catch (_) {}
+              });
+              conn.on('data', (data) => {
+                local.clientConns.set(conn.peer, conn);
+                handleHostMessage(data, conn);
+              });
               conn.on('close', () => {
                 local.clientConns.delete(conn.peer);
                 for (const [pid, peerId] of local.playerPeerMap.entries()) {
@@ -627,8 +642,22 @@
                 }
               });
             });
-            peer.on('error', () => {
-              if (local.connStatus !== 'online') setConnStatus('local');
+            peer.on('error', (err) => {
+              if (err && err.type === 'unavailable-id' && local.isHost && local.roomCode === code) {
+                if (retryCount < 6) {
+                  setConnStatus('connecting');
+                  showToast('正在重新接管房間連線...');
+                  clearTimeout(local.reconnectTimer);
+                  local.reconnectTimer = setTimeout(() => {
+                    if (local.isHost && local.roomCode === code) startHostNetwork(code, retryCount + 1);
+                  }, 2000);
+                  return;
+                }
+              }
+              if (local.connStatus !== 'online') {
+                setConnStatus('local');
+                render();
+              }
             });
           } catch (_) {
             setConnStatus('local');
@@ -708,8 +737,15 @@
 
         setConnStatus('connecting');
         let joined = false;
+        let joinRetryTimer = null;
+        let lastErrType = '';
+
+        const stopJoinRetry = () => {
+          if (joinRetryTimer) { clearInterval(joinRetryTimer); joinRetryTimer = null; }
+        };
 
         const onStateReceived = (newState) => {
+          stopJoinRetry();
           const wasOffline = !joined;
           if (!joined) {
             joined = true;
@@ -755,6 +791,7 @@
             } else if (ev.data.type === 'TICK') {
               onTickReceived(ev.data);
             } else if (ev.data.type === 'REJECT') {
+              stopJoinRetry();
               showToast(ev.data.reason || '無法加入房間');
               leaveRoom(true);
             }
@@ -762,7 +799,7 @@
           local.bc.postMessage({ type: 'JOIN', playerId: local.myId, name: local.myName, from: local.myId });
         } catch (_) {}
 
-        // 2) PeerJS
+        // 2) PeerJS with handshake retry
         if (typeof Peer !== 'undefined') {
           try {
             const peer = new Peer(undefined, PEER_CONFIG);
@@ -770,31 +807,54 @@
             peer.on('open', () => {
               const conn = peer.connect(PEER_PREFIX + code, { reliable: true });
               local.hostConn = conn;
+              const sendJoin = () => {
+                if (joined || !conn) return;
+                try { conn.send({ type: 'JOIN', playerId: local.myId, name: local.myName }); } catch (_) {}
+              };
               conn.on('open', () => {
                 setConnStatus('online');
-                conn.send({ type: 'JOIN', playerId: local.myId, name: local.myName });
+                sendJoin();
+                let tries = 0;
+                stopJoinRetry();
+                joinRetryTimer = setInterval(() => {
+                  tries += 1;
+                  if (joined || tries >= 6 || local.view === 'home') {
+                    stopJoinRetry();
+                    return;
+                  }
+                  sendJoin();
+                }, 1200);
               });
               conn.on('data', (data) => {
-                if (data.type === 'STATE') onStateReceived(data.state);
-                else if (data.type === 'TICK') onTickReceived(data);
-                else if (data.type === 'REJECT') {
+                if (!data) return;
+                if (data.type === 'HELLO' && !joined) {
+                  setConnStatus('online');
+                  sendJoin();
+                } else if (data.type === 'STATE') {
+                  setConnStatus('online');
+                  onStateReceived(data.state);
+                } else if (data.type === 'TICK') {
+                  onTickReceived(data);
+                } else if (data.type === 'REJECT') {
+                  stopJoinRetry();
                   showToast(data.reason || '無法加入房間');
                   leaveRoom(true);
                 }
               });
               conn.on('close', () => {
+                stopJoinRetry();
                 if (local.view !== 'home' && !local.isHost) {
                   setConnStatus('offline');
                   scheduleClientReconnect(false);
                 }
               });
-              conn.on('error', () => {
-                if (!joined && !isRetry) {
-                  setConnStatus('offline');
-                }
+              conn.on('error', (err) => {
+                if (err && err.type) lastErrType = err.type;
+                if (!joined && !isRetry) setConnStatus('offline');
               });
             });
-            peer.on('error', () => {
+            peer.on('error', (err) => {
+              if (err && err.type) lastErrType = err.type;
               if (!joined && local.view !== 'home') {
                 setConnStatus('offline');
                 if (isRetry) scheduleClientReconnect(false);
@@ -803,14 +863,19 @@
           } catch (_) {}
         }
 
-        // Initial join timeout only if never joined before
+        // Initial join timeout (15s for mobile 4G/5G ICE negotiation)
         if (!isRetry) {
           setTimeout(() => {
+            stopJoinRetry();
             if (!joined && local.view !== 'home' && !local.isHost && state.players.length === 0) {
-              showToast('搵唔到房間 ' + code + '，請檢查邀請碼或房主狀態');
+              if (lastErrType === 'peer-unavailable') {
+                showToast('搵唔到房間 ' + code + '（請確認房主開緊房同大家已刷新至 v3.2）');
+              } else {
+                showToast('連線逾時，請雙方重新整理網頁後再試');
+              }
               leaveRoom(false);
             }
-          }, 8000);
+          }, 15000);
         }
       }
 
@@ -907,6 +972,7 @@
             if (conn) {
               local.clientConns.set(conn.peer, conn);
               local.playerPeerMap.set(existing.id, conn.peer);
+              try { conn.send({ type: 'STATE', state }); } catch (_) {}
             }
             AudioFX.join();
             broadcastState();
@@ -931,6 +997,7 @@
           if (conn) {
             local.clientConns.set(conn.peer, conn);
             local.playerPeerMap.set(msg.playerId, conn.peer);
+            try { conn.send({ type: 'STATE', state }); } catch (_) {}
           }
           AudioFX.join();
           broadcastState();
@@ -1591,7 +1658,7 @@
               <div class="card p-4 space-y-2.5 border-neutral-900">
                 <div class="flex items-center justify-between">
                   <div class="flex items-center gap-2">
-                    <span class="w-2 h-2 rounded-full bg-red-600 animate-pulse"></span>
+                    <span class="w-2 h-2 rounded-full bg-red-600"></span>
                     <span class="text-xs font-bold text-neutral-900">30 秒作故仔時間</span>
                   </div>
                   <span id="prepSecText" class="mono text-lg font-bold ${state.prepSec <= 5 ? 'text-red-600' : 'text-neutral-900'}">${state.prepSec}s</span>
